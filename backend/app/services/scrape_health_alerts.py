@@ -4,11 +4,12 @@ Scrape-health alerts sent at the end of every POST /api/scrape run (issue #86 pa
 Role: Production never runs the in-app APScheduler (ENABLE_SCHEDULER is false in
 cloudbuild.yaml, backend/.env.example and config.py). GCP Cloud Scheduler job
 ``triangle-shows-scrape`` calls ``POST /api/scrape`` on ``0 */6 * * *`` UTC, so the end
-of that request is the one place that runs on the production cadence. When a run's
-scrape result is in hand, ``app.main.trigger_scrape`` calls ``alert_after_scrape``, which:
+of that request is the one place that runs on the production cadence. When a run ends,
+successfully or not, ``app.main.trigger_scrape`` calls ``alert_after_scrape``, which:
 
-1. evaluates every judged venue with the same shared query and pure evaluator
-   ``GET /api/v1/health/scrapers`` uses (``app.services.scrape_health_query``);
+1. evaluates every judged venue with the same shared query, pure evaluator and
+   staleness setting ``GET /api/v1/health/scrapers`` uses
+   (``app.services.scrape_health_query``), so the two surfaces never disagree;
 2. records each venue's broken/not-broken state in ``scrape_health_states`` and alerts
    on the venues whose state this run flipped (BROKE / RECOVERED);
 3. on the first run of the market calendar day, claims that day in
@@ -31,7 +32,7 @@ Every alert line uses the evaluator's ``detail``, which is already scrubbed of a
 query string (``scrub_error_message``) — never ``ScrapeLog.error_message`` itself — and
 ``send_alert`` redacts again on the way out.
 
-Requires: an async session factory (``app.database.async_session``), app.models
+Requires: an async session factory (``app.database.async_session``), app.config, app.models
 (ScrapeHealthState, ScrapeHealthDigest), app.market_time, app.observability.send_alert.
 """
 
@@ -45,6 +46,7 @@ from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.market_time import market_date_of
 from app.models import ScrapeHealthDigest, ScrapeHealthState
 from app.observability import report_error, send_alert
@@ -58,15 +60,20 @@ logger = logging.getLogger(__name__)
 
 BROKEN_STATUSES = frozenset({"warning", "critical"})
 
-# The whole alert step (evaluation, state writes, up to two webhook posts) is cut off
-# after this long. It runs inline, after the scrape result is computed and before the
+# The alert step runs inline, after the scrape result is computed and before the
 # response is returned, rather than as a background task: Cloud Run throttles a
 # container's CPU once its response is sent, so work scheduled after the response may
-# stall until the next request, which here is six hours away. Typical cost is a few
-# milliseconds of queries; the ceiling is two webhook posts at send_alert's own 10 s
-# timeout, so 20 s bounds the worst case against a scrape that already runs for minutes
-# under Cloud Run's 300 s request limit.
-ALERT_TIMEOUT_SECONDS = 20.0
+# stall until the next request, which here is six hours away. Its usual cost is a few
+# milliseconds of queries. Each phase has its own ceiling, so the worst case is
+# QUERY_TIMEOUT_SECONDS plus SEND_TIMEOUT_SECONDS per message (two at most): 30 s against
+# a scrape that already runs for minutes under Cloud Run's 300 s request limit.
+#
+# The sends are bounded one by one, not under a shared deadline, because send_alert's
+# httpx timeout is per phase (connect, write, read): one slow webhook post can run well
+# past 10 s, and under a shared deadline it would cancel the digest after it, whose
+# claim is already committed.
+QUERY_TIMEOUT_SECONDS = 10.0
+SEND_TIMEOUT_SECONDS = 10.0
 
 _STATUS_ORDER = ("ok", "warning", "critical", "unknown")
 
@@ -136,8 +143,13 @@ async def claim_daily_digest(session: AsyncSession, *, now: datetime) -> bool:
 # --- Formatting ---
 
 
+def _detail(verdict: ScrapeHealthVerdict) -> str:
+    # detail is None when a failed attempt stored no error message.
+    return verdict.detail or "no error message recorded"
+
+
 def _line(verdict: ScrapeHealthVerdict) -> str:
-    return f"{verdict.venue_slug} [{verdict.status}/{verdict.signal}] {verdict.detail}"
+    return f"{verdict.venue_slug} [{verdict.status}/{verdict.signal}] {_detail(verdict)}"
 
 
 def format_transitions(
@@ -164,7 +176,7 @@ def format_digest(site_name: str, day: date, verdicts: Sequence[ScrapeHealthVerd
     lines = [f"{site_name} scrape-health digest for {day.isoformat()}: {summary}"]
     for status in ("critical", "warning"):
         lines += [
-            f"{status}: {v.venue_slug} [{v.signal}] {v.detail}"
+            f"{status}: {v.venue_slug} [{v.signal}] {_detail(v)}"
             for v in verdicts
             if v.status == status
         ]
@@ -174,42 +186,57 @@ def format_digest(site_name: str, day: date, verdicts: Sequence[ScrapeHealthVerd
 # --- Entry points ---
 
 
-async def send_scrape_health_alerts(
+async def collect_scrape_health_alerts(
     session_factory: Callable[[], AsyncSession], *, now: Optional[datetime] = None
-) -> None:
-    """Evaluate, record, claim, commit, then send. Raises on any failure.
+) -> list[str]:
+    """Evaluate, record transitions, claim the digest and commit; return the messages
+    to send (the transition alert first, then the digest), possibly none. Raises on
+    any failure.
 
-    Staleness is evaluated (True), unlike the endpoint, which passes
-    settings.ENABLE_SCHEDULER: this runs at the end of a scrape, so something is
-    evidently scheduling scrapes, and in production that something is Cloud
-    Scheduler rather than the in-app scheduler the setting describes.
+    Staleness is gated by settings.ENABLE_SCHEDULER, exactly as the endpoint gates it,
+    so an alert never says a venue broke while GET /api/v1/health/scrapers says it is
+    ok. With the setting false in production, staleness is not alerted on.
     """
     now = now or datetime.utcnow()
     site_name = load_site_config().site.name
     async with session_factory() as session:
-        verdicts = await evaluate_scrape_health(session, now=now, evaluate_staleness=True)
+        verdicts = await evaluate_scrape_health(
+            session, now=now, evaluate_staleness=settings.ENABLE_SCHEDULER
+        )
         broke, recovered = await record_transitions(session, verdicts, now=now)
         digest_claimed = await claim_daily_digest(session, now=now)
         await session.commit()
 
+    messages = []
     if broke or recovered:
-        await send_alert(format_transitions(site_name, broke, recovered))
+        messages.append(format_transitions(site_name, broke, recovered))
     if digest_claimed:
-        await send_alert(format_digest(site_name, market_date_of(now), verdicts))
+        messages.append(format_digest(site_name, market_date_of(now), verdicts))
+    return messages
 
 
 async def alert_after_scrape(session_factory: Callable[[], AsyncSession]) -> None:
-    """Run send_scrape_health_alerts under ALERT_TIMEOUT_SECONDS. Never raises.
+    """Collect this run's messages and send them, each phase under its own timeout.
+    Never raises.
 
-    The scrape's own result is already computed when this runs, and nothing here may
-    turn it into a failure: an exception is reported and swallowed, a timeout is
-    logged and swallowed. A cancelled run after its commit loses that run's alerts
-    (and, on a digest run, that day's digest); the endpoint
+    Nothing here may turn the scrape's result into a failure: an exception is reported
+    and swallowed, a timeout is logged and swallowed. State is committed before any
+    message is sent, so a send that fails or is cut off is not retried (at-most-once);
     GET /api/v1/health/scrapers remains the system of record.
     """
     try:
-        await asyncio.wait_for(send_scrape_health_alerts(session_factory), ALERT_TIMEOUT_SECONDS)
+        messages = await asyncio.wait_for(
+            collect_scrape_health_alerts(session_factory), QUERY_TIMEOUT_SECONDS
+        )
     except asyncio.TimeoutError:
-        logger.warning("[scrape-health] alerts cut off after %.0fs", ALERT_TIMEOUT_SECONDS)
+        logger.warning("[scrape-health] evaluation cut off after %.0fs", QUERY_TIMEOUT_SECONDS)
+        return
     except Exception as exc:
         report_error(exc, where="services.scrape_health_alerts")
+        return
+
+    for text in messages:
+        try:
+            await asyncio.wait_for(send_alert(text), SEND_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            logger.warning("[scrape-health] alert post cut off after %.0fs", SEND_TIMEOUT_SECONDS)

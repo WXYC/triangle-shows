@@ -292,26 +292,11 @@ and the reconcile that deletes listings a source has stopped carrying. Its respo
 the per-venue counts and the reclassify result, so a manual trigger says what it did without
 needing the logs.
 
-**Scrape-health alerts ride on the same request.** Because nothing else in production runs on a
-schedule, the end of each `POST /api/scrape` run is where scrape health is judged and pushed to
-`ALERT_WEBHOOK_URL` (`app/services/scrape_health_alerts.py`):
+**Scrape-health alerts ride on the same request.** Because nothing else in production runs on a schedule, the end of each `POST /api/scrape` run is where scrape health is judged and pushed to `ALERT_WEBHOOK_URL` (`app/services/scrape_health_alerts.py`):
 
-- Every judged venue is evaluated exactly as `GET /api/v1/health/scrapers` does, and its
-  broken/not-broken state is stored in `scrape_health_states`. A venue whose state this run
-  flipped gets a BROKE or RECOVERED line, sent as one message per run. A conditional `UPDATE`
-  decides the flip, so two overlapping runs (a manual trigger during the scheduled one, or two
-  instances) report it once.
-- The first run of each calendar day in the region's market timezone (`site.timezone`,
-  America/New_York for Triangle) claims that day in `scrape_health_digests` with an
-  `INSERT … ON CONFLICT DO NOTHING` on the date, and the run whose insert lands sends the daily
-  digest: a count by status and every warning or critical venue. With the `0 */6 * * *` UTC
-  schedule that is the 06:00 UTC run (01:00 EST in winter, 02:00 EDT in summer). The claim is in the database, so restarts and concurrent runs cannot send it
-  twice; it is taken before sending, so a failed send is not retried that day.
-- The alert step runs inline after the scrape result is computed, under a 20-second limit, and
-  never raises: an error is reported, a timeout is logged, and the scrape response is
-  unchanged. It is not deferred to after the response, because Cloud Run throttles CPU once a
-  response is sent. Alerts carry the evaluator's scrubbed `detail`, never the raw
-  `ScrapeLog.error_message`.
+- Every judged venue is evaluated exactly as `GET /api/v1/health/scrapers` evaluates it (same query, same evaluator, same `ENABLE_SCHEDULER` gate on staleness, so the two never disagree), and its broken (warning or critical) or not-broken state is stored in `scrape_health_states`. A venue whose state this run flipped gets a BROKE or RECOVERED line, sent as one message per run. A conditional `UPDATE` decides the flip, so two overlapping runs (a manual trigger during the scheduled one, or two instances) report it once. A venue seen for the first time is recorded silently.
+- The first run of each calendar day in the region's market timezone (`site.timezone`, America/New_York for Triangle) claims that day in `scrape_health_digests` with an `INSERT … ON CONFLICT DO NOTHING` on the date, and the run whose insert lands sends the daily digest: a count by status and every warning or critical venue. With the `0 */6 * * *` UTC schedule that is the 06:00 UTC run (01:00 EST in winter, 02:00 EDT in summer). The claim is in the database, so restarts and concurrent runs cannot send it twice; it is taken before sending, so a failed send is not retried that day.
+- The alert step runs inline when the scrape ends, on its failure path too, and never raises: an error is reported, a timeout is logged, and the scrape's response is unchanged. The queries get 10 seconds and each message another 10, so the worst case is 30 seconds. It is not deferred to after the response, because Cloud Run throttles CPU once a response is sent. Alerts carry the evaluator's scrubbed `detail`, never the raw `ScrapeLog.error_message`.
 
 ## Data
 
