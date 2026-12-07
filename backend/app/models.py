@@ -260,7 +260,7 @@ class ScrapeLog(Base):
     # 30-day baseline scan (app/services/scrape_health.py, issue #86 part 1) --
     # started_at DESC matches both queries' ORDER BY exactly. venue_id leads the
     # composite, so it also covers every lookup the single-column ix_scrape_logs_venue_id
-    # index served (migration 0010 drops that index in a separate commit).
+    # index served (migration 0015 drops that index in a separate commit).
     __table_args__ = (
         Index("ix_scrape_logs_venue_id_started_at", "venue_id", started_at.desc()),
     )
