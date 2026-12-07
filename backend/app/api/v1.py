@@ -35,7 +35,7 @@ from app.api.common import (
 from app.cadence import CRON_HOURS
 from app.config import settings
 from app.database import get_session
-from app.models import EventStatus, ScrapeLog, Venue
+from app.models import MANUAL_SCRAPER_TYPE, EventStatus, ScrapeLog, Venue
 from app.schemas import EventResponse, HealthResponse, ScraperHealthResponse, VenueResponse
 from app.services.events_query import query_events
 from app.services.scrape_health import BASELINE_WINDOW_DAYS, evaluate_venue_health
@@ -227,7 +227,9 @@ async def get_scraper_health(session: AsyncSession = Depends(get_session)) -> li
 
     Measured end to end over a real connection at 110K rows, 21 venues: this loop's 22
     round trips take a median 4.47ms, against 3.64ms for the LATERAL equivalent below in
-    a single round trip — 0.83ms apart. That gap was measured over loopback, so a
+    a single round trip — 0.83ms apart. That measurement predates the per-venue baseline
+    query below, which doubles the round trips (43 for 21 venues), each another bounded
+    index scan. That gap was measured over loopback, so a
     networked deployment widens it roughly in proportion to RTT; at this venue count it
     still does not approach mattering for an endpoint with no latency budget to speak of.
 
@@ -238,7 +240,15 @@ async def get_scraper_health(session: AsyncSession = Depends(get_session)) -> li
     millisecond is not worth a Postgres-specific construct in the request path today.
     """
     now = datetime.utcnow()
-    venues = (await session.execute(select(Venue).order_by(Venue.city, Venue.name))).scalars().all()
+    # Manual (promoter) venues are never scraped -- scrape_all excludes them -- so they
+    # have no history to judge and would only ever read "unknown" (or "stale").
+    venues = (
+        await session.execute(
+            select(Venue)
+            .where(Venue.scraper_type != MANUAL_SCRAPER_TYPE)
+            .order_by(Venue.city, Venue.name)
+        )
+    ).scalars().all()
 
     baseline_cutoff = now - timedelta(days=BASELINE_WINDOW_DAYS)
 
@@ -258,7 +268,8 @@ async def get_scraper_health(session: AsyncSession = Depends(get_session)) -> li
         # The evaluator's silent-zero guard needs the venue's most recent healthy scrape
         # inside the baseline window, and the row cap above cannot promise to reach it:
         # unscheduled attempts are unbounded (RUN_STARTUP_SCRAPE writes a full round on
-        # every redeploy, and POST /api/scrape is unauthenticated), so any fixed row
+        # every redeploy where it is enabled, and POST /api/scrape accepts any caller
+        # unless SCRAPE_ALLOWED_SERVICE_ACCOUNTS is set), so any fixed row
         # count can be pushed past by churn. Fetch that one row directly instead of
         # inferring it, because the failure it prevents is the inverted one -- a
         # truncated history reads as "this venue never shows events, so its zeros are
