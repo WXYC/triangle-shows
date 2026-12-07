@@ -27,6 +27,7 @@ app.sentry_hook alone, which is what keeps this module vendor-free), app.redacti
 (the same credential scrubber applied at every other sink in this codebase).
 """
 
+import asyncio
 import logging
 from typing import Optional
 
@@ -43,8 +44,11 @@ except ImportError:  # pragma: no cover - exercised by the two-deletion opt-out
 logger = logging.getLogger(__name__)
 
 # A short, fixed timeout: an alert POST must never hang the caller (a scrape, a
-# scheduler job) waiting on a slow or dead webhook endpoint.
+# scheduler job) waiting on a slow or dead webhook endpoint. httpx applies it per phase
+# (connect, write, read, pool), so one post could still run several times as long;
+# _ALERT_DEADLINE_SECONDS bounds the whole post.
 _ALERT_TIMEOUT = httpx.Timeout(10.0)
+_ALERT_DEADLINE_SECONDS = 10.0
 
 
 def report_error(exc: BaseException, *, where: str, context: Optional[dict] = None) -> None:
@@ -101,10 +105,15 @@ async def send_alert(text: str) -> None:
     if not settings.ALERT_WEBHOOK_URL:
         logger.info("[alert] %s", scrubbed)
         return
-    try:
+    async def _post() -> None:
         async with _alert_client() as client:
             response = await client.post(settings.ALERT_WEBHOOK_URL, json={"text": scrubbed})
             response.raise_for_status()
+
+    try:
+        await asyncio.wait_for(_post(), _ALERT_DEADLINE_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning("[alert] webhook post cut off after %.0fs", _ALERT_DEADLINE_SECONDS)
     except httpx.HTTPStatusError as e:
         # Never str(e), never the URL, and never routed through report_error: the
         # webhook's secret lives in the URL PATH

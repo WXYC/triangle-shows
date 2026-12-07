@@ -31,7 +31,6 @@ from app.api.common import (
     split_csv,
     today_in_market,
 )
-from app.config import settings
 from app.database import get_session
 from app.models import EventStatus
 from app.schemas import EventResponse, HealthResponse, ScraperHealthResponse, VenueResponse
@@ -164,54 +163,9 @@ async def get_scraper_health(session: AsyncSession = Depends(get_session)) -> li
     has no deprecated-router twin to share a handler with (see backend/README.md's
     "API contracts" section — precedent: GET /api/v1/site).
 
-    Staleness (one of the evaluator's three signals) is only meaningful when
-    something is actually scheduled to run it, so this passes
-    settings.ENABLE_SCHEDULER through unchanged rather than assuming True — a
-    freshly-seeded dev database or a region not yet switched on would otherwise
-    report every venue "critical" for having no recent scrapes it was never
-    supposed to have.
-
-    One query per venue, not one windowed query over all of them. Issue #86 asks for
-    "one query over the recent log window"; that wording is not followed, deliberately,
-    because both single-query forms are worse here — measured on a 21-venue database at
-    11K and 110K scrape_logs rows:
-
-    - A *time*-windowed single query (the literal reading) breaks the staleness signal.
-      Bounding by `started_at >= now - 30d` returns nothing at all for a venue whose last
-      scrape was 45 days ago, so the evaluator sees an empty history and reports "unknown"
-      — precisely the venue that should report "critical/stale". The per-venue LIMIT below
-      is ordered started_at DESC with no lower bound, so row 0 is always the true most
-      recent attempt however old it is, which is what makes "stale" detectable at all.
-    - A window-function single query (row_number() OVER (PARTITION BY venue_id)) preserves
-      the semantics but reads the whole table to do it: 2929 shared buffers vs 727 for the
-      equivalent LATERAL, and it grows with scrape_logs, which is never pruned.
-
-    What the per-venue loop (app.services.scrape_health_query) costs instead is one round trip per venue, and each of those queries is
-    flat under table growth rather than linear: the per-venue index scan measured 0.115ms
-    at 11K rows and 0.182ms at 110K — a 10x table for a 1.6x query, since the composite
-    (venue_id, started_at DESC) index makes the cost index depth plus the row cap, independent
-    of how large the table gets. The only dimension that scales it is venue count, which
-    grows slowly and by deliberate act (Seattle roughly doubles it; nationwide scaling is
-    issue #84's problem, not this endpoint's).
-
-    Measured end to end over a real connection at 110K rows, 21 venues: that loop's 22
-    round trips take a median 4.47ms, against 3.64ms for the LATERAL equivalent below in
-    a single round trip — 0.83ms apart. That measurement predates the per-venue baseline
-    query below, which doubles the round trips (43 for 21 venues), each another bounded
-    index scan. That gap was measured over loopback, so a
-    networked deployment widens it roughly in proportion to RTT; at this venue count it
-    still does not approach mattering for an endpoint with no latency budget to speak of.
-
-    If venue count ever makes the round trips matter, the fix is that LATERAL join
-    (`venues JOIN LATERAL (SELECT ... WHERE venue_id = v.id ORDER BY started_at DESC
-    LIMIT n) ON true`), which EXPLAIN shows performs the identical per-venue index scans
-    (loops=21, same Index Cond) in one round trip. It is not done here because sub-
-    millisecond is not worth a Postgres-specific construct in the request path today.
+    The venue set, the per-venue fetch, the staleness gate and the reasoning behind
+    the query shape live in app.services.scrape_health_query.evaluate_scrape_health,
+    shared with the end-of-scrape alerts so the two surfaces always agree.
     """
-    # The venue set (manual venues excluded), the two-query fetch and the row cap all
-    # live in app.services.scrape_health_query, shared with the end-of-scrape alerts so
-    # the two surfaces judge the same venues from the same rows.
-    verdicts = await evaluate_scrape_health(
-        session, now=datetime.utcnow(), evaluate_staleness=settings.ENABLE_SCHEDULER
-    )
+    verdicts = await evaluate_scrape_health(session, now=datetime.utcnow())
     return [ScraperHealthResponse.model_validate(verdict) for verdict in verdicts]

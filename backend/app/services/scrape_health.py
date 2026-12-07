@@ -60,6 +60,16 @@ BASELINE_WINDOW_DAYS = 30
 # (app.cadence.max_gap_hours) -- 2x, not 1x, so a single missed run never pages.
 STALENESS_MULTIPLIER = 2
 
+# --- Statuses ---
+
+# Every status the evaluator returns, in the order reports list them.
+STATUSES = ("ok", "warning", "critical", "unknown")
+
+# The statuses that count as "broken" for alerting. `unknown` (no scrape history yet)
+# is deliberately not one: never-scraped is not broken, and counting it would page
+# once for every venue added to venues.toml before its first scrape finishes.
+BROKEN_STATUSES = frozenset({"warning", "critical"})
+
 # --- Verdict ---
 
 
@@ -72,11 +82,16 @@ class ScrapeHealthVerdict:
     """
 
     venue_slug: str
-    status: str  # "ok" | "warning" | "critical" | "unknown"
+    status: str  # one of STATUSES
     signal: Optional[str]  # None on ok/unknown
     detail: Optional[str]  # already scrubbed -- see scrub_error_message below
     last_success_at: Optional[datetime]
     last_attempt_at: Optional[datetime]
+
+    @property
+    def is_broken(self) -> bool:
+        """True for a warning or critical verdict (see BROKEN_STATUSES)."""
+        return self.status in BROKEN_STATUSES
 
 
 # --- Redaction ---

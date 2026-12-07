@@ -22,17 +22,14 @@ instances) and restarts (Cloud Run scales to zero between runs). Each answer is 
 atomic statement: a conditional UPDATE that only the flipping run matches, and an
 INSERT ... ON CONFLICT DO NOTHING on the day's primary key that only one run lands.
 
-"Broken" is warning or critical. ``unknown`` (a venue with no scrape history yet) is
-deliberately on the not-broken side: never-scraped is not broken, and grouping it with
-broken would page once for every venue added to venues.toml in the window before its
-first scrape. A venue whose scrapes actually fail is unaffected, because failed
-attempts are visible rows and it reaches critical on the consecutive-failure signal.
+"Broken" is ``ScrapeHealthVerdict.is_broken`` (warning or critical; never-scraped
+``unknown`` is deliberately not broken -- see ``BROKEN_STATUSES``).
 
 Every alert line uses the evaluator's ``detail``, which is already scrubbed of any
 query string (``scrub_error_message``) — never ``ScrapeLog.error_message`` itself — and
 ``send_alert`` redacts again on the way out.
 
-Requires: an async session factory (``app.database.async_session``), app.config, app.models
+Requires: an async session factory (``app.database.async_session``), app.models
 (ScrapeHealthState, ScrapeHealthDigest), app.market_time, app.observability.send_alert.
 """
 
@@ -46,11 +43,10 @@ from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.market_time import market_date_of
 from app.models import ScrapeHealthDigest, ScrapeHealthState
 from app.observability import report_error, send_alert
-from app.services.scrape_health import ScrapeHealthVerdict
+from app.services.scrape_health import STATUSES, ScrapeHealthVerdict
 from app.services.scrape_health_query import evaluate_scrape_health
 from app.site_config import load_site_config
 
@@ -58,31 +54,19 @@ logger = logging.getLogger(__name__)
 
 # --- Constants ---
 
-BROKEN_STATUSES = frozenset({"warning", "critical"})
-
 # The alert step runs inline, after the scrape result is computed and before the
 # response is returned, rather than as a background task: Cloud Run throttles a
 # container's CPU once its response is sent, so work scheduled after the response may
 # stall until the next request, which here is six hours away. Its usual cost is a few
-# milliseconds of queries. Each phase has its own ceiling, so the worst case is
-# QUERY_TIMEOUT_SECONDS plus SEND_TIMEOUT_SECONDS per message (two at most): 30 s against
-# a scrape that already runs for minutes under Cloud Run's 300 s request limit.
-#
-# The sends are bounded one by one, not under a shared deadline, because send_alert's
-# httpx timeout is per phase (connect, write, read): one slow webhook post can run well
-# past 10 s, and under a shared deadline it would cancel the digest after it, whose
-# claim is already committed.
+# milliseconds of queries. The queries are bounded here; each webhook post is bounded
+# by send_alert itself (10 s), so the worst case is 30 s against a scrape that already
+# runs for minutes under Cloud Run's 300 s request limit. Bounding the posts one by
+# one, not under a shared deadline, keeps a slow transition post from cancelling the
+# digest after it, whose claim is already committed.
 QUERY_TIMEOUT_SECONDS = 10.0
-SEND_TIMEOUT_SECONDS = 10.0
-
-_STATUS_ORDER = ("ok", "warning", "critical", "unknown")
 
 
 # --- State ---
-
-
-def _is_broken(verdict: ScrapeHealthVerdict) -> bool:
-    return verdict.status in BROKEN_STATUSES
 
 
 async def record_transitions(
@@ -101,7 +85,7 @@ async def record_transitions(
     broke: list[ScrapeHealthVerdict] = []
     recovered: list[ScrapeHealthVerdict] = []
     for verdict in verdicts:
-        broken = _is_broken(verdict)
+        broken = verdict.is_broken
         inserted = await session.execute(
             insert(ScrapeHealthState)
             .values(venue_slug=verdict.venue_slug, is_broken=broken, changed_at=now)
@@ -124,8 +108,9 @@ async def record_transitions(
     return broke, recovered
 
 
-async def claim_daily_digest(session: AsyncSession, *, now: datetime) -> bool:
-    """Claim the digest for ``now``'s market calendar day; True for exactly one caller.
+async def claim_daily_digest(session: AsyncSession, *, now: datetime) -> Optional[date]:
+    """Claim the digest for ``now``'s market calendar day. Returns that day for exactly
+    one caller and None for every other.
 
     The day boundary is the region's market timezone (site.timezone, the same zone
     app.cadence's cron hours are read in), not UTC, which rolls over mid-evening in
@@ -137,7 +122,7 @@ async def claim_daily_digest(session: AsyncSession, *, now: datetime) -> bool:
         .on_conflict_do_nothing(index_elements=[ScrapeHealthDigest.digest_date])
         .returning(ScrapeHealthDigest.digest_date)
     )
-    return claimed.first() is not None
+    return claimed.scalar_one_or_none()
 
 
 # --- Formatting ---
@@ -172,14 +157,12 @@ def format_digest(site_name: str, day: date, verdicts: Sequence[ScrapeHealthVerd
     that scrapes (or alerting) stopped.
     """
     counts = Counter(v.status for v in verdicts)
-    summary = ", ".join(f"{counts[status]} {status}" for status in _STATUS_ORDER)
+    summary = ", ".join(f"{counts[status]} {status}" for status in STATUSES)
     lines = [f"{site_name} scrape-health digest for {day.isoformat()}: {summary}"]
-    for status in ("critical", "warning"):
-        lines += [
-            f"{status}: {v.venue_slug} [{v.signal}] {_detail(v)}"
-            for v in verdicts
-            if v.status == status
-        ]
+    broken = sorted(
+        (v for v in verdicts if v.is_broken), key=lambda v: v.status != "critical"
+    )
+    lines += [_line(v) for v in broken]
     return "\n".join(lines)
 
 
@@ -193,31 +176,28 @@ async def collect_scrape_health_alerts(
     to send (the transition alert first, then the digest), possibly none. Raises on
     any failure.
 
-    Staleness is gated by settings.ENABLE_SCHEDULER, exactly as the endpoint gates it,
-    so an alert never says a venue broke while GET /api/v1/health/scrapers says it is
-    ok. With the setting false in production, staleness is not alerted on.
+    Staleness follows settings.ENABLE_SCHEDULER, read inside evaluate_scrape_health
+    for both this and GET /api/v1/health/scrapers, so the two never disagree.
     """
     now = now or datetime.utcnow()
     site_name = load_site_config().site.name
     async with session_factory() as session:
-        verdicts = await evaluate_scrape_health(
-            session, now=now, evaluate_staleness=settings.ENABLE_SCHEDULER
-        )
+        verdicts = await evaluate_scrape_health(session, now=now)
         broke, recovered = await record_transitions(session, verdicts, now=now)
-        digest_claimed = await claim_daily_digest(session, now=now)
+        digest_day = await claim_daily_digest(session, now=now)
         await session.commit()
 
     messages = []
     if broke or recovered:
         messages.append(format_transitions(site_name, broke, recovered))
-    if digest_claimed:
-        messages.append(format_digest(site_name, market_date_of(now), verdicts))
+    if digest_day is not None:
+        messages.append(format_digest(site_name, digest_day, verdicts))
     return messages
 
 
 async def alert_after_scrape(session_factory: Callable[[], AsyncSession]) -> None:
-    """Collect this run's messages and send them, each phase under its own timeout.
-    Never raises.
+    """Collect this run's messages under QUERY_TIMEOUT_SECONDS and send them (each
+    post bounded by send_alert). Never raises.
 
     Nothing here may turn the scrape's result into a failure: an exception is reported
     and swallowed, a timeout is logged and swallowed. State is committed before any
@@ -236,7 +216,4 @@ async def alert_after_scrape(session_factory: Callable[[], AsyncSession]) -> Non
         return
 
     for text in messages:
-        try:
-            await asyncio.wait_for(send_alert(text), SEND_TIMEOUT_SECONDS)
-        except asyncio.TimeoutError:
-            logger.warning("[scrape-health] alert post cut off after %.0fs", SEND_TIMEOUT_SECONDS)
+        await send_alert(text)

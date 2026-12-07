@@ -11,7 +11,7 @@ venue sitting behind a fresh bot wall.
 
 from datetime import datetime, timedelta
 
-from app.models import MANUAL_SCRAPER_TYPE, ScrapeLog
+from app.models import MANUAL_SCRAPER_TYPE
 from app.services.scrape_health_query import (
     RECENT_SCRAPE_LOG_LIMIT,
     fetch_judged_venues,
@@ -19,20 +19,7 @@ from app.services.scrape_health_query import (
 )
 
 
-def _add_log(session, venue, *, started_at, status="success", events_found=0):
-    session.add(
-        ScrapeLog(
-            venue_id=venue.id,
-            scraper_type=venue.scraper_type,
-            status=status,
-            events_found=events_found,
-            started_at=started_at,
-            finished_at=started_at + timedelta(seconds=5),
-        )
-    )
-
-
-async def test_the_baseline_row_is_returned_even_when_the_cap_cannot_reach_it(session, make_venue):
+async def test_the_baseline_row_is_returned_even_when_the_cap_cannot_reach_it(session, make_venue, add_scrape_log):
     """The capped slice is bounded by row count, not by time, so a high-frequency
     venue's cap can span less wall-clock time than the 30-day baseline window. The
     separately-fetched baseline row is what keeps the evaluator's silent-zero guard
@@ -44,10 +31,10 @@ async def test_the_baseline_row_is_returned_even_when_the_cap_cannot_reach_it(se
     # More zero-event successes than the cap, at a cadence dense enough that the cap
     # reaches back only ~15 days -- half the baseline window.
     for i in range(RECENT_SCRAPE_LOG_LIMIT + 20):
-        _add_log(session, venue, started_at=now - timedelta(hours=2 * i))
+        add_scrape_log(venue, started_at=now - timedelta(hours=2 * i))
     # The venue's last healthy scrape: inside the 30-day window, well outside the cap.
     baseline_at = now - timedelta(days=28)
-    _add_log(session, venue, started_at=baseline_at, events_found=9)
+    add_scrape_log(venue, started_at=baseline_at, events_found=9)
     await session.commit()
 
     logs = await fetch_venue_scrape_logs(session, venue.id, now=now)
@@ -60,7 +47,7 @@ async def test_the_baseline_row_is_returned_even_when_the_cap_cannot_reach_it(se
     ), "the baseline row the cap could not reach was not fetched separately"
 
 
-async def test_a_baseline_row_already_inside_the_cap_is_not_duplicated(session, make_venue):
+async def test_a_baseline_row_already_inside_the_cap_is_not_duplicated(session, make_venue, add_scrape_log):
     """Both queries run in one session, so SQLAlchemy's identity map hands back the
     same object for a row the capped fetch already had. Appending it again would put
     a duplicate at the end of the list -- harmless-looking, but the evaluator slices
@@ -68,9 +55,9 @@ async def test_a_baseline_row_already_inside_the_cap_is_not_duplicated(session, 
     venue = await make_venue(slug="baseline-in-range")
     now = datetime.utcnow()
 
-    _add_log(session, venue, started_at=now - timedelta(hours=30), events_found=7)
+    add_scrape_log(venue, started_at=now - timedelta(hours=30), events_found=7)
     for hours_ago in (18, 12, 6):
-        _add_log(session, venue, started_at=now - timedelta(hours=hours_ago))
+        add_scrape_log(venue, started_at=now - timedelta(hours=hours_ago))
     await session.commit()
 
     logs = await fetch_venue_scrape_logs(session, venue.id, now=now)
@@ -80,7 +67,7 @@ async def test_a_baseline_row_already_inside_the_cap_is_not_duplicated(session, 
     assert len({log.id for log in logs}) == 4
 
 
-async def test_rows_newer_than_now_are_excluded_from_both_queries(session, make_venue):
+async def test_rows_newer_than_now_are_excluded_from_both_queries(session, make_venue, add_scrape_log):
     """`now` bounds the capped slice and the baseline query alike: a caller asking
     "as of yesterday" must not be handed rows that hadn't happened yet, in either
     query."""
@@ -90,8 +77,8 @@ async def test_rows_newer_than_now_are_excluded_from_both_queries(session, make_
 
     # A nonzero success inside the last 24h -- the newest baseline candidate overall,
     # but invisible to a caller evaluating as of 24h ago.
-    _add_log(session, venue, started_at=now - timedelta(hours=3), events_found=11)
-    _add_log(session, venue, started_at=now - timedelta(hours=36), events_found=4)
+    add_scrape_log(venue, started_at=now - timedelta(hours=3), events_found=11)
+    add_scrape_log(venue, started_at=now - timedelta(hours=36), events_found=4)
     await session.commit()
 
     logs = await fetch_venue_scrape_logs(session, venue.id, now=as_of)
