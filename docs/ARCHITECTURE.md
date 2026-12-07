@@ -292,6 +292,27 @@ and the reconcile that deletes listings a source has stopped carrying. Its respo
 the per-venue counts and the reclassify result, so a manual trigger says what it did without
 needing the logs.
 
+**Scrape-health alerts ride on the same request.** Because nothing else in production runs on a
+schedule, the end of each `POST /api/scrape` run is where scrape health is judged and pushed to
+`ALERT_WEBHOOK_URL` (`app/services/scrape_health_alerts.py`):
+
+- Every judged venue is evaluated exactly as `GET /api/v1/health/scrapers` does, and its
+  broken/not-broken state is stored in `scrape_health_states`. A venue whose state this run
+  flipped gets a BROKE or RECOVERED line, sent as one message per run. A conditional `UPDATE`
+  decides the flip, so two overlapping runs (a manual trigger during the scheduled one, or two
+  instances) report it once.
+- The first run of each calendar day in the region's market timezone (`site.timezone`,
+  America/New_York for Triangle) claims that day in `scrape_health_digests` with an
+  `INSERT … ON CONFLICT DO NOTHING` on the date, and the run whose insert lands sends the daily
+  digest: a count by status and every warning or critical venue. With the `0 */6 * * *` UTC
+  schedule that is the 06:00 UTC run (01:00 EST in winter, 02:00 EDT in summer). The claim is in the database, so restarts and concurrent runs cannot send it
+  twice; it is taken before sending, so a failed send is not retried that day.
+- The alert step runs inline after the scrape result is computed, under a 20-second limit, and
+  never raises: an error is reported, a timeout is logged, and the scrape response is
+  unchanged. It is not deferred to after the response, because Cloud Run throttles CPU once a
+  response is sent. Alerts carry the evaluator's scrubbed `detail`, never the raw
+  `ScrapeLog.error_message`.
+
 ## Data
 
 Neon is managed PostgreSQL, running in AWS `us-east-1` and reached through its pooler endpoint.
@@ -351,6 +372,7 @@ interval is the lever if an outage needs noticing sooner.
 | Deploy never goes live | Check Cloud Build history — the trigger only fires on `prod` |
 | `/api/health` reports an old SHA | The new revision failed to start; check Cloud Run logs for a migration error |
 | Scrapes stopped | Cloud Scheduler job disabled, or its OIDC service account lost permission |
+| No daily scrape-health digest | Scrapes stopped (above), or `ALERT_WEBHOOK_URL` is unset or rejecting posts (look for `[alert] webhook post failed` or `[scrape-health]` in the logs) |
 
 Recovery notes: the Cloud Run service itself needs no manual recreation — `gcloud run deploy`
 creates it if absent, so a push to `prod` rebuilds it from nothing. The pieces that are *not*
