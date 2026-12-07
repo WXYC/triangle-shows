@@ -47,7 +47,8 @@ def group_for(venue: _HasScraperType) -> ScrapeGroup:
     Mirrors ``ScrapeManager.scrape_indie``'s ``Venue.scraper_type != "ticketmaster"``
     complement exactly (``app/scrapers/manager.py``), so a brand-new scraper type
     classifies as "indie" correctly by construction, with no lookup-table entry to
-    remember to add.
+    remember to add. Manual venues also land in "indie" here, but they are never
+    scraped at all, so callers that judge scrape history exclude them first.
     """
     return "ticketmaster" if venue.scraper_type == "ticketmaster" else "indie"
 
