@@ -1,31 +1,15 @@
 """
 The ScrapeLog fetch behind every scrape-health verdict.
 
-Role: the database half of scrape-health, shared by every caller of the pure evaluator
-in ``app.services.scrape_health`` — ``GET /api/v1/health/scrapers`` (``app/api/v1.py``)
-and the alerts that ``POST /api/scrape`` sends when a run ends
-(``app/services/scrape_health_alerts.py``). Both need the identical two-query shape
-(a capped recent fetch, plus the baseline row that fetch cannot promise to reach), and
-the row cap and baseline window have to agree between them: the two surfaces answer the
-same question about the same venue, so an operator reading "ok" off the endpoint and
-"BROKE" out of an alert an hour later has no way to tell which one is wrong. One
-implementation is how they agree — issue #86 part 1's review already found a real defect
-in exactly the cap/baseline interaction below, and a second copy would be a second place
-for that class of bug to live on uncorrected.
+Role: the database half of scrape-health, shared by ``GET /api/v1/health/scrapers``
+(``app/api/v1.py``) and the alerts ``POST /api/scrape`` sends when a run ends
+(``app/services/scrape_health_alerts.py``). One implementation is how the two surfaces
+judge the same venues from the same rows with the same staleness gate; it is a leaf
+beside ``app.services.events_query`` so neither caller imports the other. The pure
+evaluator in ``app.services.scrape_health`` stays database-free.
 
-Neither caller should import the other: the API layer sits above the services, and a
-service importing ``app.api`` inverts the one-way rule ``app/cadence.py``'s docstring
-spells out. A leaf both can depend on is the shape that satisfies the rule without
-duplicating the query; this module is that leaf, sibling of
-``app.services.events_query``, which is likewise the one place every read surface goes
-for its shared query.
-
-``app.services.scrape_health`` itself is deliberately not that home: it is duck-typed and
-database-free on purpose, so the evaluator stays unit-testable on plain dataclasses with
-no session, no engine, and no SQLAlchemy import at all.
-
-Requires: an async SQLAlchemy session (``app.database``), ``app.models`` (ScrapeLog, Venue),
-``BASELINE_WINDOW_DAYS`` (``app.services.scrape_health``), ``CRON_HOURS`` (``app.cadence``).
+Requires: an async SQLAlchemy session (``app.database``), app.config, ``app.models``
+(ScrapeLog, Venue), ``app.services.scrape_health``, ``CRON_HOURS`` (``app.cadence``).
 """
 
 from datetime import datetime, timedelta
@@ -34,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.cadence import CRON_HOURS
+from app.config import settings
 from app.models import MANUAL_SCRAPER_TYPE, ScrapeLog, Venue
 from app.services.scrape_health import (
     BASELINE_WINDOW_DAYS,
@@ -48,10 +33,9 @@ from app.services.scrape_health import (
 # hour to CRON_HOURS["indie"] would quietly make a fixed literal the binding constraint on
 # how far back the evaluator can see.
 #
-# The cap deliberately does NOT carry the silent-zero baseline guard: no row count can,
-# since unscheduled attempts are unbounded (see the baseline query below). What it does
-# bound is how far back the recency signals and last_success_at can reach, which degrades
-# gracefully -- a too-small cap costs a last_success_at timestamp, not a flipped verdict.
+# What the cap bounds is how far back the recency signals and last_success_at can reach,
+# which degrades gracefully -- a too-small cap costs a last_success_at timestamp, not a
+# flipped verdict. It cannot carry the silent-zero baseline (fetch_venue_scrape_logs).
 #
 # SCRAPE_LOG_FETCH_HEADROOM covers attempts the cron table doesn't predict -- the startup
 # scrape on every redeploy, and manual POST /api/scrape triggers, both of which write
@@ -145,19 +129,45 @@ async def fetch_judged_venues(session: AsyncSession) -> list[Venue]:
 
 
 async def evaluate_scrape_health(
-    session: AsyncSession, *, now: datetime, evaluate_staleness: bool
+    session: AsyncSession, *, now: datetime
 ) -> list[ScrapeHealthVerdict]:
     """The scrape-health verdict of every judged venue as of ``now``.
 
-    One query pair per venue (see ``fetch_venue_scrape_logs``), not one windowed query
-    over all of them; ``GET /api/v1/health/scrapers``'s docstring records the
-    measurements behind that choice. ``evaluate_staleness`` passes straight through to
-    the evaluator, which never reads it from settings itself.
+    Staleness is evaluated only when settings.ENABLE_SCHEDULER is on: it is meaningful
+    only when something is scheduled to keep venues fresh, and a freshly seeded dev
+    database or a region not yet switched on would otherwise read every venue
+    "critical". The setting is read here, once for both callers, so an alert can never
+    call a venue broken while the endpoint calls it ok.
+
+    One query pair per venue, not one windowed query over all of them. Issue #86 asks
+    for "one query over the recent log window"; that wording is not followed, because
+    both single-query forms are worse here -- measured on a 21-venue database at 11K and
+    110K scrape_logs rows:
+
+    - A *time*-windowed single query breaks the staleness signal: bounding by
+      ``started_at >= now - 30d`` returns nothing for a venue last scraped 45 days ago,
+      so the evaluator reports "unknown" for precisely the venue that should read
+      "critical/stale".
+    - A window-function single query (``row_number() OVER (PARTITION BY venue_id)``)
+      keeps the semantics but reads the whole table: 2929 shared buffers vs 727 for the
+      equivalent LATERAL, growing with scrape_logs, which is never pruned.
+
+    The loop costs one round trip per query, each flat under table growth: the
+    per-venue index scan measured 0.115ms at 11K rows and 0.182ms at 110K, since the
+    composite (venue_id, started_at DESC) index makes the cost index depth plus the row
+    cap. End to end over loopback at 110K rows, 22 round trips took a median 4.47ms
+    against 3.64ms for a single LATERAL query; the baseline query since doubles the round
+    trips (43 for 21 venues). If venue count ever makes that matter, the fix is
+    ``venues JOIN LATERAL (SELECT ... WHERE venue_id = v.id ORDER BY started_at DESC
+    LIMIT n) ON true``, which EXPLAIN shows performs the identical per-venue index scans
+    in one round trip.
     """
     verdicts = []
     for venue in await fetch_judged_venues(session):
         logs = await fetch_venue_scrape_logs(session, venue.id, now=now)
         verdicts.append(
-            evaluate_venue_health(venue, logs, now=now, evaluate_staleness=evaluate_staleness)
+            evaluate_venue_health(
+                venue, logs, now=now, evaluate_staleness=settings.ENABLE_SCHEDULER
+            )
         )
     return verdicts

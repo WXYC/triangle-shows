@@ -100,7 +100,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 # so schema creation doesn't silently depend on which modules the routers happen to
 # import.
 from app.database import Base, get_session  # noqa: E402
-from app.models import Event, EventMissState, FeedFetch, Venue  # noqa: E402, F401
+from app.models import Event, EventMissState, FeedFetch, ScrapeLog, Venue  # noqa: E402, F401
 from app.main import app  # noqa: E402
 
 
@@ -278,6 +278,39 @@ async def make_venue(session):
         return venue
 
     return _make
+
+
+@pytest_asyncio.fixture
+async def make_scraped_venue(make_venue):
+    """make_venue defaulting to a scraped type. make_venue's own default is a manual
+    venue, which scrape-health never judges (scrape_all never scrapes one)."""
+
+    async def _make(**overrides) -> Venue:
+        overrides.setdefault("scraper_type", "venuepilot")
+        return await make_venue(**overrides)
+
+    return _make
+
+
+@pytest.fixture
+def add_scrape_log(session):
+    """Add (without committing) a ScrapeLog attempt for ``venue`` that finished five
+    seconds after ``started_at``."""
+
+    def _add(venue, *, started_at, status="success", events_found=0, error_message=None) -> None:
+        session.add(
+            ScrapeLog(
+                venue_id=venue.id,
+                scraper_type=venue.scraper_type,
+                status=status,
+                events_found=events_found,
+                error_message=error_message,
+                started_at=started_at,
+                finished_at=started_at + timedelta(seconds=5),
+            )
+        )
+
+    return _add
 
 
 @pytest_asyncio.fixture

@@ -11,6 +11,7 @@ the real SDK live in ``test_sentry_hook.py``, guarded by
 import asyncio
 import json
 import logging
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -148,6 +149,26 @@ class TestSendAlert:
         monkeypatch.setattr(observability, "_alert_client", _mock_client_factory(handler))
 
         await observability.send_alert("alert during an outage")  # must not raise
+
+    async def test_a_post_that_hangs_is_cut_off_at_the_overall_deadline(self, monkeypatch, caplog):
+        """httpx's timeout applies per phase (connect, write, read), so a webhook that
+        trickles its response could hold a caller far past it. send_alert bounds the
+        whole post, logs, and still never raises."""
+        caplog.set_level(logging.WARNING, logger="app.observability")
+
+        async def handler(request):
+            await asyncio.sleep(30)
+            return httpx.Response(200)
+
+        monkeypatch.setattr(settings, "ALERT_WEBHOOK_URL", WEBHOOK_URL)
+        monkeypatch.setattr(observability, "_alert_client", _mock_client_factory(handler))
+        monkeypatch.setattr(observability, "_ALERT_DEADLINE_SECONDS", 0.2)
+
+        started = time.monotonic()
+        await observability.send_alert("alert text")
+
+        assert time.monotonic() - started < 5
+        assert "cut off" in caplog.text
 
     async def test_a_failed_post_logs_only_the_exception_type_and_status(self, monkeypatch, caplog):
         caplog.set_level(logging.WARNING, logger="app.observability")

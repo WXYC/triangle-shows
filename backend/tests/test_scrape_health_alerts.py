@@ -21,23 +21,10 @@ import pytest
 
 import app.services.scrape_health_alerts as alerts
 from app.market_time import market_date_of
-from app.models import ScrapeLog
 from app.services.scrape_health import ScrapeHealthVerdict
 from tests.conftest import FAKE_KEY, TM_URL
 
 # --- Fixtures and helpers ---
-
-
-@pytest.fixture
-def make_venue(make_venue):
-    """The shared factory defaults to a manual venue, which scrape-health never judges
-    (scrape_all never scrapes one), so default to a scraped type here instead."""
-
-    async def _make(**overrides):
-        overrides.setdefault("scraper_type", "venuepilot")
-        return await make_venue(**overrides)
-
-    return _make
 
 
 @pytest.fixture
@@ -50,20 +37,6 @@ def sent(monkeypatch):
 
     monkeypatch.setattr(alerts, "send_alert", _capture)
     return texts
-
-
-def _add_log(session, venue, *, started_at, status="success", events_found=5, error_message=None):
-    session.add(
-        ScrapeLog(
-            venue_id=venue.id,
-            scraper_type=venue.scraper_type,
-            status=status,
-            events_found=events_found,
-            error_message=error_message,
-            started_at=started_at,
-            finished_at=started_at + timedelta(seconds=5),
-        )
-    )
 
 
 def _verdict(slug: str, status: str, signal=None, detail=None) -> ScrapeHealthVerdict:
@@ -185,13 +158,13 @@ async def test_two_overlapping_runs_report_one_transition_once(_sessionmaker):
 
 async def test_the_digest_is_claimed_once_per_market_day(session):
     evening = datetime(2026, 12, 8, 1, 0)  # Dec 7, 20:00 EST
-    assert await alerts.claim_daily_digest(session, now=evening) is True
+    assert await alerts.claim_daily_digest(session, now=evening) == date(2026, 12, 7)
     await session.commit()
 
     # Still Dec 7 in the market zone, though Dec 8 in UTC.
-    assert await alerts.claim_daily_digest(session, now=datetime(2026, 12, 8, 4, 30)) is False
+    assert await alerts.claim_daily_digest(session, now=datetime(2026, 12, 8, 4, 30)) is None
     # First run after market midnight.
-    assert await alerts.claim_daily_digest(session, now=datetime(2026, 12, 8, 6, 0)) is True
+    assert await alerts.claim_daily_digest(session, now=datetime(2026, 12, 8, 6, 0)) == date(2026, 12, 8)
     await session.commit()
 
 
@@ -208,19 +181,20 @@ async def test_two_concurrent_runs_claim_the_digest_exactly_once(_sessionmaker):
             return claimed
 
     results = await asyncio.gather(*(_claim() for _ in range(4)))
-    assert sorted(results) == [False, False, False, True]
+    assert results.count(date(2026, 12, 7)) == 1
+    assert results.count(None) == 3
 
 
 # --- End of POST /api/scrape ---
 
 
 async def test_the_first_scrape_of_the_day_sends_the_digest_and_later_ones_do_not(
-    client, session, make_venue, sent, scrape_endpoint
+    client, session, make_scraped_venue, add_scrape_log, sent, scrape_endpoint
 ):
-    venue = await make_venue(slug="motorco", name="Motorco")
+    venue = await make_scraped_venue(slug="motorco", name="Motorco")
     now = datetime.utcnow()
     for hours_ago in (18, 12, 6):
-        _add_log(session, venue, started_at=now - timedelta(hours=hours_ago))
+        add_scrape_log(venue, started_at=now - timedelta(hours=hours_ago))
     await session.commit()
 
     first = await client.post("/api/scrape")
@@ -235,20 +209,19 @@ async def test_the_first_scrape_of_the_day_sends_the_digest_and_later_ones_do_no
 
 
 async def test_a_venue_that_breaks_between_runs_is_alerted_with_the_scrubbed_detail(
-    client, session, make_venue, sent, scrape_endpoint
+    client, session, make_scraped_venue, add_scrape_log, sent, scrape_endpoint
 ):
-    venue = await make_venue(slug="red-hat", name="Red Hat", scraper_type="ticketmaster")
+    venue = await make_scraped_venue(slug="red-hat", name="Red Hat", scraper_type="ticketmaster")
     now = datetime.utcnow()
     for hours_ago in (18, 12, 6):
-        _add_log(session, venue, started_at=now - timedelta(hours=hours_ago, minutes=1))
+        add_scrape_log(venue, started_at=now - timedelta(hours=hours_ago, minutes=1))
     await session.commit()
 
     await client.post("/api/scrape")  # baseline + the day's digest
     sent.clear()
 
     for minutes_ago in (3, 2, 1):
-        _add_log(
-            session,
+        add_scrape_log(
             venue,
             started_at=now - timedelta(minutes=minutes_ago),
             status="failed",
@@ -293,35 +266,8 @@ async def test_a_slow_evaluation_is_cut_off_at_its_timeout(client, monkeypatch, 
     assert time.monotonic() - started < 5
 
 
-async def test_a_hanging_webhook_post_does_not_starve_the_next_one(monkeypatch):
-    """Each message has its own bound. httpx's 10 s timeout is per phase (connect,
-    write, read), so one slow post can take well past 10 s; under a single shared
-    deadline it would cancel the digest that follows it, after the day's claim was
-    already committed."""
-
-    async def _collect(session_factory, *, now=None):
-        return ["transitions", "digest"]
-
-    delivered: list[str] = []
-
-    async def _send(text):
-        if text == "transitions":
-            await asyncio.sleep(30)
-        delivered.append(text)
-
-    monkeypatch.setattr(alerts, "collect_scrape_health_alerts", _collect)
-    monkeypatch.setattr(alerts, "send_alert", _send)
-    monkeypatch.setattr(alerts, "SEND_TIMEOUT_SECONDS", 0.2)
-
-    started = time.monotonic()
-    await alerts.alert_after_scrape(lambda: None)
-
-    assert delivered == ["digest"]
-    assert time.monotonic() - started < 5
-
-
 async def test_a_failed_scrape_still_runs_the_alert_path(
-    client, session, make_venue, monkeypatch, sent, _sessionmaker
+    client, session, make_scraped_venue, monkeypatch, sent, scrape_endpoint
 ):
     """A scrape that raises wholesale (a scraper import error, say) still gets judged
     and still sends the day's digest, so a run of failures does not also silence the
@@ -329,14 +275,13 @@ async def test_a_failed_scrape_still_runs_the_alert_path(
     still the scrape's 500."""
     from app.scrapers.manager import ScrapeManager
 
-    await make_venue(slug="motorco")
+    await make_scraped_venue(slug="motorco")
     await session.commit()
 
     async def _boom(self, scraper_types=None):
         raise RuntimeError("scraper import failed")
 
     monkeypatch.setattr(ScrapeManager, "scrape_all", _boom)
-    monkeypatch.setattr("app.database.async_session", _sessionmaker)
     monkeypatch.setattr("app.main.report_error", lambda exc, **kw: None)
 
     response = await client.post("/api/scrape")
@@ -347,7 +292,8 @@ async def test_a_failed_scrape_still_runs_the_alert_path(
 
 @pytest.mark.parametrize("scheduler_enabled", [True, False])
 async def test_staleness_follows_the_same_setting_as_the_endpoint(
-    client, session, make_venue, monkeypatch, sent, scheduler_enabled
+    client, session, make_scraped_venue, add_scrape_log, monkeypatch, sent, _sessionmaker,
+    scheduler_enabled,
 ):
     """The alerts and GET /api/v1/health/scrapers must agree: an alert saying a venue
     broke while the endpoint reports it ok leaves an operator unable to tell which is
@@ -355,12 +301,12 @@ async def test_staleness_follows_the_same_setting_as_the_endpoint(
     from app.config import settings
 
     monkeypatch.setattr(settings, "ENABLE_SCHEDULER", scheduler_enabled)
-    venue = await make_venue(slug="forgotten")
-    _add_log(session, venue, started_at=datetime.utcnow() - timedelta(days=10))
+    venue = await make_scraped_venue(slug="forgotten")
+    add_scrape_log(venue, started_at=datetime.utcnow() - timedelta(days=10))
     await session.commit()
 
     endpoint = (await client.get("/api/v1/health/scrapers")).json()
-    await alerts.alert_after_scrape(alerts_session_factory(session))
+    await alerts.alert_after_scrape(_sessionmaker)
 
     expected = "critical" if scheduler_enabled else "ok"
     assert endpoint[0]["status"] == expected
@@ -386,21 +332,11 @@ def test_the_digest_lists_every_broken_venue_and_counts_the_rest():
         "Triangle Shows scrape-health digest for 2026-12-07: "
         "1 ok, 1 warning, 1 critical, 1 unknown"
     )
-    assert "critical: motorco [consecutive_failures] HTTP 403" in text
-    assert "warning: local-506 [silent_zero] possible bot wall or markup change" in text
+    assert text.splitlines()[1:] == [
+        "motorco [critical/consecutive_failures] HTTP 403",
+        "local-506 [warning/silent_zero] possible bot wall or markup change",
+    ]
     assert "cats-cradle" not in text and "new-venue" not in text
-
-
-def alerts_session_factory(session):
-    """A session factory handing out the test's own session, for calling the alert
-    path directly without going through POST /api/scrape."""
-    import contextlib
-
-    @contextlib.asynccontextmanager
-    async def _factory():
-        yield session
-
-    return _factory
 
 
 def test_a_failure_with_no_stored_message_does_not_render_none():

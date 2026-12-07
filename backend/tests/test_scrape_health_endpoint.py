@@ -187,9 +187,9 @@ async def test_staleness_is_not_evaluated_when_the_scheduler_is_disabled(client,
     """settings.ENABLE_SCHEDULER defaults to False (dev/tests/a region not yet
     switched on); a venue whose only scrape is long in the past must not read
     "critical" purely because nothing was ever scheduled to keep it fresh."""
-    import app.api.v1 as v1_module
+    from app.config import settings
 
-    assert v1_module.settings.ENABLE_SCHEDULER is False
+    assert settings.ENABLE_SCHEDULER is False
 
     venue = await make_venue(slug="old-but-fine")
     session.add(
