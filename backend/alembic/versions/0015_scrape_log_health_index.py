@@ -1,4 +1,4 @@
-"""Alembic migration 0010: composite (venue_id, started_at DESC) index on scrape_logs.
+"""Alembic migration 0015: composite (venue_id, started_at DESC) index on scrape_logs.
 
 Role: Serves the scrape-health evaluator (app/services/scrape_health.py, issue #86
 part 1) — both the per-venue latest-N query and the 30-day baseline scan filter and
@@ -21,8 +21,8 @@ Requires: A live PostgreSQL database reachable via DATABASE_URL.
 from alembic import op
 import sqlalchemy as sa
 
-revision = '0010'
-down_revision = '0009'
+revision = '0015'
+down_revision = '0014'
 branch_labels = None
 depends_on = None
 
