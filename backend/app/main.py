@@ -14,7 +14,7 @@ import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager, suppress
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Optional
 
@@ -464,12 +464,13 @@ async def trigger_scrape(
     the scrape's outcome or hold its response for long.
     """
     from app.database import async_session
+    from app.scrapers.manager import ScrapeManager
     from fastapi import HTTPException
 
     if caller:
         logger.info(f"[scrape] triggered by {caller}")
 
-    scrape = (lambda manager: manager.scrape_all(scraper_types=[scraper_type])) if scraper_type else None
+    scrape = partial(ScrapeManager.scrape_all, scraper_types=[scraper_type]) if scraper_type else None
     try:
         run = await scrape_and_alert(async_session, scrape)
     except Exception as e:
