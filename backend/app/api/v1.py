@@ -17,11 +17,10 @@ schemas (app.schemas), shared route helpers/handlers (app.api.common), the share
 query service (app.services.events_query).
 """
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.common import (
@@ -32,43 +31,13 @@ from app.api.common import (
     split_csv,
     today_in_market,
 )
-from app.cadence import CRON_HOURS
 from app.config import settings
 from app.database import get_session
-from app.models import MANUAL_SCRAPER_TYPE, EventStatus, ScrapeLog, Venue
+from app.models import EventStatus
 from app.schemas import EventResponse, HealthResponse, ScraperHealthResponse, VenueResponse
 from app.services.events_query import query_events
-from app.services.scrape_health import BASELINE_WINDOW_DAYS, evaluate_venue_health
+from app.services.scrape_health_query import evaluate_scrape_health
 from app.site_config import SiteConfig, load_site_config
-
-# Row cap for the per-venue scrape_logs query below.
-#
-# Derived from the cadence table rather than hand-set, so it can't become a second
-# copy of cadence knowledge -- the exact drift app/cadence.py exists to prevent, where
-# adding one hour to CRON_HOURS["indie"] would quietly make a fixed literal the
-# binding constraint on how far back the evaluator can see.
-#
-# The cap deliberately does NOT carry the silent-zero baseline guard: no row count can,
-# since unscheduled attempts are unbounded (see the baseline query in the handler).
-# What it does bound is how far back the recency signals and last_success_at can reach,
-# which degrades gracefully -- a too-small cap costs a last_success_at timestamp, not a
-# flipped verdict.
-#
-# SCRAPE_LOG_FETCH_HEADROOM covers attempts the cron table doesn't predict -- the
-# startup scrape on every redeploy, and manual POST /api/scrape triggers, both of which
-# write ScrapeLog rows like any other attempt.
-SCRAPE_LOG_FETCH_HEADROOM = 2
-_MAX_SCHEDULED_RUNS_PER_DAY = max(len(hours) for hours in CRON_HOURS.values())
-_RECENT_SCRAPE_LOG_LIMIT = (
-    BASELINE_WINDOW_DAYS * _MAX_SCHEDULED_RUNS_PER_DAY * SCRAPE_LOG_FETCH_HEADROOM
-)
-
-# Ordering by started_at DESC (matching the ix_scrape_logs_venue_id_started_at
-# composite index added alongside this endpoint) means row 0 is always the true most
-# recent attempt regardless of how old it is -- a venue silent for the whole window
-# still resolves to a real "stale"/"critical" verdict rather than misreporting
-# "unknown". The cap is a safety valve on response size, never the thing that decides
-# which window the evaluator sees.
 
 # --- Router ---
 
@@ -217,7 +186,7 @@ async def get_scraper_health(session: AsyncSession = Depends(get_session)) -> li
       the semantics but reads the whole table to do it: 2929 shared buffers vs 727 for the
       equivalent LATERAL, and it grows with scrape_logs, which is never pruned.
 
-    What this loop costs instead is one round trip per venue, and each of those queries is
+    What the per-venue loop (app.services.scrape_health_query) costs instead is one round trip per venue, and each of those queries is
     flat under table growth rather than linear: the per-venue index scan measured 0.115ms
     at 11K rows and 0.182ms at 110K — a 10x table for a 1.6x query, since the composite
     (venue_id, started_at DESC) index makes the cost index depth plus the row cap, independent
@@ -225,7 +194,7 @@ async def get_scraper_health(session: AsyncSession = Depends(get_session)) -> li
     grows slowly and by deliberate act (Seattle roughly doubles it; nationwide scaling is
     issue #84's problem, not this endpoint's).
 
-    Measured end to end over a real connection at 110K rows, 21 venues: this loop's 22
+    Measured end to end over a real connection at 110K rows, 21 venues: that loop's 22
     round trips take a median 4.47ms, against 3.64ms for the LATERAL equivalent below in
     a single round trip — 0.83ms apart. That measurement predates the per-venue baseline
     query below, which doubles the round trips (43 for 21 venues), each another bounded
@@ -239,61 +208,10 @@ async def get_scraper_health(session: AsyncSession = Depends(get_session)) -> li
     (loops=21, same Index Cond) in one round trip. It is not done here because sub-
     millisecond is not worth a Postgres-specific construct in the request path today.
     """
-    now = datetime.utcnow()
-    # Manual (promoter) venues are never scraped -- scrape_all excludes them -- so they
-    # have no history to judge and would only ever read "unknown" (or "stale").
-    venues = (
-        await session.execute(
-            select(Venue)
-            .where(Venue.scraper_type != MANUAL_SCRAPER_TYPE)
-            .order_by(Venue.city, Venue.name)
-        )
-    ).scalars().all()
-
-    baseline_cutoff = now - timedelta(days=BASELINE_WINDOW_DAYS)
-
-    verdicts = []
-    for venue in venues:
-        logs = list(
-            (
-                await session.execute(
-                    select(ScrapeLog)
-                    .where(ScrapeLog.venue_id == venue.id, ScrapeLog.started_at <= now)
-                    .order_by(ScrapeLog.started_at.desc())
-                    .limit(_RECENT_SCRAPE_LOG_LIMIT)
-                )
-            ).scalars().all()
-        )
-
-        # The evaluator's silent-zero guard needs the venue's most recent healthy scrape
-        # inside the baseline window, and the row cap above cannot promise to reach it:
-        # unscheduled attempts are unbounded (RUN_STARTUP_SCRAPE writes a full round on
-        # every redeploy where it is enabled, and POST /api/scrape accepts any caller
-        # unless SCRAPE_ALLOWED_SERVICE_ACCOUNTS is set), so any fixed row
-        # count can be pushed past by churn. Fetch that one row directly instead of
-        # inferring it, because the failure it prevents is the inverted one -- a
-        # truncated history reads as "this venue never shows events, so its zeros are
-        # normal" and reports ok for a venue behind a fresh bot wall.
-        baseline_row = (
-            await session.execute(
-                select(ScrapeLog)
-                .where(
-                    ScrapeLog.venue_id == venue.id,
-                    ScrapeLog.status == "success",
-                    ScrapeLog.events_found > 0,
-                    ScrapeLog.started_at >= baseline_cutoff,
-                    ScrapeLog.started_at <= now,
-                )
-                .order_by(ScrapeLog.started_at.desc())
-                .limit(1)
-            )
-        ).scalars().first()
-        # Identity, not equality: both queries run in one session, so SQLAlchemy's
-        # identity map returns the same object for a row the capped fetch already had.
-        # Appending a duplicate would corrupt the consecutive-window slice.
-        if baseline_row is not None and not any(row is baseline_row for row in logs):
-            logs.append(baseline_row)
-
-        verdict = evaluate_venue_health(venue, logs, now=now, evaluate_staleness=settings.ENABLE_SCHEDULER)
-        verdicts.append(ScraperHealthResponse.model_validate(verdict))
-    return verdicts
+    # The venue set (manual venues excluded), the two-query fetch and the row cap all
+    # live in app.services.scrape_health_query, shared with the end-of-scrape alerts so
+    # the two surfaces judge the same venues from the same rows.
+    verdicts = await evaluate_scrape_health(
+        session, now=datetime.utcnow(), evaluate_staleness=settings.ENABLE_SCHEDULER
+    )
+    return [ScraperHealthResponse.model_validate(verdict) for verdict in verdicts]

@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from app.api.v1 import _RECENT_SCRAPE_LOG_LIMIT
+from app.services.scrape_health_query import RECENT_SCRAPE_LOG_LIMIT
 from app.models import MANUAL_SCRAPER_TYPE, ScrapeLog
 
 
@@ -48,7 +48,7 @@ async def test_a_high_frequency_venue_still_sees_its_silent_zero_baseline(
     # More zero-event successes than the endpoint's row cap, all inside the baseline
     # window, so the capped fetch cannot reach the 28-day baseline row and only the
     # dedicated baseline query can supply it.
-    recent_rows = _RECENT_SCRAPE_LOG_LIMIT + 10
+    recent_rows = RECENT_SCRAPE_LOG_LIMIT + 10
     spacing = timedelta(days=27) / recent_rows
     for i in range(recent_rows):
         started = now - spacing * i
