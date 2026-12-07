@@ -454,9 +454,18 @@ async def trigger_scrape(
     scraper_type: str = None,
     caller: Optional[str] = Depends(require_scrape_token),
 ):
-    """Trigger a scrape of every venue, or of one scraper_type."""
+    """Trigger a scrape of every venue, or of one scraper_type.
+
+    When the scrape result is in hand, the run also sends the scrape-health alerts: a
+    BROKE/RECOVERED alert for every venue whose health this run flipped, plus the daily
+    digest on the market day's first run (app.services.scrape_health_alerts). This
+    request is the only thing on the production cadence -- the in-app scheduler is off
+    in production -- so it is where alerting runs. That step is bounded and never
+    raises, so it cannot fail the scrape or hold its response for long.
+    """
     from app.database import async_session
     from app.scrapers.manager import ScrapeManager
+    from app.services.scrape_health_alerts import alert_after_scrape
     from fastapi import HTTPException
 
     if caller:
@@ -473,7 +482,7 @@ async def trigger_scrape(
             # triggers a scrape by hand can then see whether the classifier actually did
             # anything, instead of having to find a log line — which is how a pass that
             # classified nothing went unnoticed through a whole release.
-            return {"results": results, "reclassified": manager.last_reclassify}
+            response = {"results": results, "reclassified": manager.last_reclassify}
     except Exception as e:
         report_error(e, where="main.trigger_scrape")
         # This endpoint is unauthenticated, and failures here happen *outside*
@@ -483,6 +492,11 @@ async def trigger_scrape(
         # describe_exception also names the exception class, so a failure whose
         # message is empty no longer reports a bare "" (upstream #15).
         raise HTTPException(status_code=500, detail=describe_exception(e))
+
+    # Outside the try above, after the scrape's own session has closed: an alerting
+    # problem is not a scrape failure, and alert_after_scrape swallows its own errors.
+    await alert_after_scrape(async_session)
+    return response
 
 
 async def _unhandled_exception_handler(request, exc: Exception):
