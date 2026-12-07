@@ -10,7 +10,8 @@ is followed by ``alert_after_scrape`` exactly once. Alerting used to live in the
 alone, which left a deployment that only scrapes on startup or on the in-app schedule
 without a single alert or digest.
 
-The alert step runs when the scrape ends, on its failure path too (a scrape that raises
+The alert step runs when the scrape ends, on its failure path too (not when the run is
+cancelled; see scrape_and_alert) (a scrape that raises
 wholesale still gets judged and still sends the day's digest), after the scrape's own
 session has closed. ``alert_after_scrape`` never raises, so the scrape's outcome, a result
 or an exception, reaches the caller unchanged; each caller keeps its own error handling.
@@ -40,14 +41,23 @@ async def scrape_and_alert(
 ) -> ScrapeRun:
     """Run ``scrape`` on a fresh ScrapeManager, then the scrape-health alerts.
 
-    ``scrape`` picks the venues: every venue by default (``ScrapeManager.scrape_all``), or a narrower entry point such as ``ScrapeManager.scrape_indie``, so the
+    ``scrape`` picks the venues: every venue by default (``ScrapeManager.scrape_all``),
+    or a narrower entry point such as ``ScrapeManager.scrape_indie``, so the
     venue-selection rules stay in ScrapeManager. Raises whatever the scrape raises,
     after the alerts have run.
+
+    A cancelled run (shutdown cancelling the startup scrape) skips the alerts:
+    CancelledError is not an Exception, so neither alert call below runs for it.
+    Judging a half-done run from an exiting process would commit its state and then
+    risk losing the post, which is never re-sent.
     """
     try:
         async with session_factory() as session:
             manager = ScrapeManager(session)
             results = await (scrape(manager) if scrape else manager.scrape_all())
-            return ScrapeRun(results, manager.last_reclassify)
-    finally:
+            run = ScrapeRun(results, manager.last_reclassify)
+    except Exception:
         await alert_after_scrape(session_factory)
+        raise
+    await alert_after_scrape(session_factory)
+    return run
