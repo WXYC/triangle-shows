@@ -86,7 +86,7 @@ class TestStartupScrapeLogsFailuresLoudly:
         assert "logger.warning" not in source
 
     def test_the_reclassify_result_is_logged(self, source):
-        assert "last_reclassify" in source
+        assert "run.reclassified" in source
 
 
 class TestFailedScrapesSayWhatWentWrong:
