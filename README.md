@@ -212,12 +212,16 @@ Because Railway's GitHub App is not installed on the fork, the workflow drives t
 
 To deploy a specific commit out of band, run the workflow manually (`workflow_dispatch`) or `railway redeploy --service triangle-shows --from-source --yes` locally against a linked project.
 
+### How the fork scrapes
+
+There is no Cloud Scheduler here and nothing calls `POST /api/scrape` on a schedule. The fork scrapes in the background when the service starts (`RUN_STARTUP_SCRAPE`, so every deploy and restart scrapes), and on the in-app APScheduler's cadence when `ENABLE_SCHEDULER` is true. `POST /api/scrape` stays available for a scrape by hand. All three triggers go through one shared path (`app/services/scrape_run.py`), so the scrape-health alerts and the daily digest (`ALERT_WEBHOOK_URL`, below) follow every scrape, whichever trigger started it.
+
 ### Service variables
 
 Beyond the `RAILWAY_TOKEN` GitHub Actions secret above, the Railway **service** itself takes optional variables (set via the Railway dashboard or `railway variables`, not a GitHub secret) for internal error capture — see `backend/README.md`'s "Internal error capture" section and `docs/SELF-HOSTING.md`'s "Operating this" for what each one does:
 
 - **`SENTRY_DSN`** — enables the exception tracker. Unset by default; internal errors still reach the container's stderr log stream without it.
-- **`ALERT_WEBHOOK_URL`** — a Slack/Mattermost/Discord incoming-webhook URL for scrape-health alerts, not internal errors. At the end of every `POST /api/scrape` run, a venue whose health the run flipped gets a BROKE/RECOVERED alert, and the market day's first run also sends a daily digest. Empty logs the text instead of posting it. The in-app scheduler (`ENABLE_SCHEDULER`) does not go through that endpoint, so alerts need something calling `POST /api/scrape` on a schedule.
+- **`ALERT_WEBHOOK_URL`** — a Slack/Mattermost/Discord incoming-webhook URL for scrape-health alerts, not internal errors. At the end of every scrape run, whichever trigger started it (below), a venue whose health the run flipped gets a BROKE/RECOVERED alert, and the market day's first run also sends a daily digest. Empty logs the text instead of posting it.
 - **`GIT_COMMIT`** — should be set to `${{RAILWAY_GIT_COMMIT_SHA}}` so `GET /api/v1/health` reports a real build SHA instead of `"unknown"`. This is a **gate, not a given**: Railway's GitHub App is not installed on this fork (the deploy workflow uses the CLI instead, above), so the reference variable may not resolve. Check that it actually resolves on the running service before setting it — if it resolves empty, leave `GIT_COMMIT` unset (today's honest `"unknown"` beats a silently empty version string) and file the build-arg fix instead. *Outcome: not yet checked post-merge.*
 
 ### Working on the WXYC fork

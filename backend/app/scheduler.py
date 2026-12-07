@@ -3,7 +3,9 @@ APScheduler job definitions for periodic scraping.
 
 Role: Started during FastAPI app startup (main.py) when ENABLE_SCHEDULER=true.
       Runs scrape jobs on a fixed cron schedule as an alternative to Cloud Scheduler
-      HTTP triggers — both ultimately call the same ScrapeManager logic. Every job here
+      HTTP triggers — both go through app.services.scrape_run.scrape_and_alert, so
+      both scrape with the same ScrapeManager logic and both send the scrape-health
+      alerts. Every job here
       only ever adds or updates events; nothing scheduled deletes them, deliberately
       (see configure_scheduler).
 Requires: ENABLE_SCHEDULER env var (via config.py), app.scrapers.manager.ScrapeManager,
@@ -25,6 +27,7 @@ from app.cadence import cron_hour_string
 from app.database import async_session
 from app.observability import report_error
 from app.scrapers.manager import ScrapeManager
+from app.services.scrape_run import scrape_and_alert
 from app.site_config import load_site_config
 
 # --- Module-level setup ---
@@ -36,25 +39,24 @@ scheduler = AsyncIOScheduler()
 
 
 # --- Scheduled job callbacks ---
+#
+# Both go through app.services.scrape_run.scrape_and_alert, the path every scrape
+# trigger shares, so a scheduled run sends the scrape-health alerts like any other.
 
 async def scrape_ticketmaster_job():
     """Scrape Ticketmaster venues."""
     logger.info("Starting scheduled Ticketmaster scrape")
-    async with async_session() as session:
-        manager = ScrapeManager(session)
-        results = await manager.scrape_ticketmaster()
-        for r in results:
-            logger.info(f"  {r}")
+    run = await scrape_and_alert(async_session, ScrapeManager.scrape_ticketmaster)
+    for r in run.results:
+        logger.info(f"  {r}")
 
 
 async def scrape_indie_job():
     """Scrape indie venues."""
     logger.info("Starting scheduled indie venue scrape")
-    async with async_session() as session:
-        manager = ScrapeManager(session)
-        results = await manager.scrape_indie()
-        for r in results:
-            logger.info(f"  {r}")
+    run = await scrape_and_alert(async_session, ScrapeManager.scrape_indie)
+    for r in run.results:
+        logger.info(f"  {r}")
 
 
 # --- Error/missed-job reporting ---

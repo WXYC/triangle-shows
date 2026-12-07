@@ -1,11 +1,13 @@
 """
-Scrape-health alerts sent at the end of every POST /api/scrape run (issue #86 part 2).
+Scrape-health alerts sent at the end of every scrape run (issue #86 part 2).
 
-Role: Production never runs the in-app APScheduler (ENABLE_SCHEDULER is false in
-cloudbuild.yaml, backend/.env.example and config.py). GCP Cloud Scheduler job
-``triangle-shows-scrape`` calls ``POST /api/scrape`` on ``0 */6 * * *`` UTC, so the end
-of that request is the one place that runs on the production cadence. When a run ends,
-successfully or not, ``app.main.trigger_scrape`` calls ``alert_after_scrape``, which:
+Role: Every scrape trigger (the startup scrape, the in-app APScheduler jobs and
+``POST /api/scrape``) goes through ``app.services.scrape_run.scrape_and_alert``. Which
+trigger runs on a deployment's cadence is configuration: upstream's production calls
+``POST /api/scrape`` from Cloud Scheduler on ``0 */6 * * *`` UTC with the in-app scheduler
+off, while a deployment without an external scheduler scrapes on startup and on the
+in-app schedule. When a run ends, successfully or not, ``scrape_and_alert`` calls
+``alert_after_scrape``, which:
 
 1. evaluates every judged venue with the same shared query, pure evaluator and
    staleness setting ``GET /api/v1/health/scrapers`` uses

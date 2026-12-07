@@ -29,6 +29,7 @@ from app.observability import flush_errors, init_error_tracking, report_error
 from app.redaction import describe_exception, redact_handler
 from app.seed import seed_venues
 from app.scheduler import scheduler, configure_scheduler
+from app.services.scrape_run import scrape_and_alert
 from app.site_config import load_site_config
 from app.api import events, venues, health, feeds, v1, admin, submissions
 from app import notify, tokens
@@ -135,13 +136,12 @@ async def _startup_scrape():
     """Run a full scrape in the background on startup."""
     logger.info("Startup scrape: beginning...")
     try:
-        from app.scrapers.manager import ScrapeManager
-        async with async_session() as session:
-            manager = ScrapeManager(session)
-            results = await manager.scrape_all()
-            for r in results:
-                logger.info(f"  [startup] {r}")
-            logger.info(f"Startup scrape: reclassify {manager.last_reclassify}")
+        # The shared scrape path, so the startup scrape sends the scrape-health alerts
+        # too. A deployment with no external scheduler may scrape only here.
+        run = await scrape_and_alert(async_session)
+        for r in run.results:
+            logger.info(f"  [startup] {r}")
+        logger.info(f"Startup scrape: reclassify {run.reclassified}")
         logger.info("Startup scrape: complete")
     except Exception as e:
         # Non-fatal: the API should still serve cached data even if the scrape fails
@@ -456,34 +456,22 @@ async def trigger_scrape(
 ):
     """Trigger a scrape of every venue, or of one scraper_type.
 
-    When the scrape result is in hand, the run also sends the scrape-health alerts: a
+    Like every scrape trigger, the run goes through app.services.scrape_run's
+    scrape_and_alert, which follows the scrape with the scrape-health alerts: a
     BROKE/RECOVERED alert for every venue whose health this run flipped, plus the daily
-    digest on the market day's first run (app.services.scrape_health_alerts). This
-    request is the only thing on the production cadence -- the in-app scheduler is off
-    in production -- so it is where alerting runs. That step also runs when the scrape
-    fails, is bounded, and never raises, so it cannot change the scrape's outcome or
-    hold its response for long.
+    digest on the market day's first run (app.services.scrape_health_alerts). That step
+    also runs when the scrape fails, is bounded, and never raises, so it cannot change
+    the scrape's outcome or hold its response for long.
     """
     from app.database import async_session
-    from app.scrapers.manager import ScrapeManager
-    from app.services.scrape_health_alerts import alert_after_scrape
     from fastapi import HTTPException
 
     if caller:
         logger.info(f"[scrape] triggered by {caller}")
 
+    scrape = (lambda manager: manager.scrape_all(scraper_types=[scraper_type])) if scraper_type else None
     try:
-        async with async_session() as session:
-            manager = ScrapeManager(session)
-            if scraper_type:
-                results = await manager.scrape_all(scraper_types=[scraper_type])
-            else:
-                results = await manager.scrape_all()
-            # Report the reclassify pass alongside the per-venue results. A caller that
-            # triggers a scrape by hand can then see whether the classifier actually did
-            # anything, instead of having to find a log line — which is how a pass that
-            # classified nothing went unnoticed through a whole release.
-            response = {"results": results, "reclassified": manager.last_reclassify}
+        run = await scrape_and_alert(async_session, scrape)
     except Exception as e:
         report_error(e, where="main.trigger_scrape")
         # This endpoint is unauthenticated, and failures here happen *outside*
@@ -493,13 +481,11 @@ async def trigger_scrape(
         # describe_exception also names the exception class, so a failure whose
         # message is empty no longer reports a bare "" (upstream #15).
         raise HTTPException(status_code=500, detail=describe_exception(e))
-    finally:
-        # After the scrape's own session has closed, and on the failure path too: a
-        # scrape that raises wholesale still gets judged and still sends the day's
-        # digest. alert_after_scrape swallows its own errors, so it cannot replace the
-        # scrape's outcome.
-        await alert_after_scrape(async_session)
-    return response
+    # Report the reclassify pass alongside the per-venue results. A caller that
+    # triggers a scrape by hand can then see whether the classifier actually did
+    # anything, instead of having to find a log line — which is how a pass that
+    # classified nothing went unnoticed through a whole release.
+    return {"results": run.results, "reclassified": run.reclassified}
 
 
 async def _unhandled_exception_handler(request, exc: Exception):
