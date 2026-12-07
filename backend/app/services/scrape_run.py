@@ -10,10 +10,9 @@ is followed by ``alert_after_scrape`` exactly once. Alerting used to live in the
 alone, which left a deployment that only scrapes on startup or on the in-app schedule
 without a single alert or digest.
 
-The alert step runs when the scrape ends, on its failure path too (not when the run is
-cancelled; see scrape_and_alert) (a scrape that raises
-wholesale still gets judged and still sends the day's digest), after the scrape's own
-session has closed. ``alert_after_scrape`` never raises, so the scrape's outcome, a result
+The alert step runs when the scrape ends, after the scrape's own session has closed, and
+on its failure path too: a scrape that raises wholesale still gets judged and still sends
+the day's digest. A cancelled run skips it (see scrape_and_alert). ``alert_after_scrape`` never raises, so the scrape's outcome, a result
 or an exception, reaches the caller unchanged; each caller keeps its own error handling.
 
 Requires: an async session factory (``app.database.async_session`` or a test's), passed
@@ -56,7 +55,7 @@ async def scrape_and_alert(
             manager = ScrapeManager(session)
             results = await (scrape(manager) if scrape else manager.scrape_all())
             run = ScrapeRun(results, manager.last_reclassify)
-    except Exception:
+    except Exception:  # not `finally`: a cancelled run must skip the alerts
         await alert_after_scrape(session_factory)
         raise
     await alert_after_scrape(session_factory)

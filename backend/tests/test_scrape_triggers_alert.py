@@ -13,6 +13,7 @@ time) counts the alert step and returns no messages, so nothing is sent.
 """
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -52,16 +53,16 @@ TRIGGERS = {
 def calls(monkeypatch, _sessionmaker):
     """Stub the scrape and the alert evaluation, and point every trigger's session
     factory at the test database. Returns the shared call log."""
-    log: dict[str, list] = {"scrape": [], "alert": [], "fail": [False]}
+    log = SimpleNamespace(scrape=[], alert=[], fail=False)
 
     async def _scrape_all(self, scraper_types=None, exclude_scraper_types=None):
-        log["scrape"].append((scraper_types, exclude_scraper_types))
-        if log["fail"][0]:
+        log.scrape.append((scraper_types, exclude_scraper_types))
+        if log.fail:
             raise RuntimeError("scrape exploded")
         return []
 
     async def _collect(session_factory, *, now=None):
-        log["alert"].append(session_factory)
+        log.alert.append(session_factory)
         return []
 
     monkeypatch.setattr(ScrapeManager, "scrape_all", _scrape_all)
@@ -79,7 +80,7 @@ async def test_each_trigger_runs_the_alert_step_once_per_scrape(
     client, calls, trigger, scrape_fails
 ):
     run, propagates_failure = TRIGGERS[trigger]
-    calls["fail"][0] = scrape_fails
+    calls.fail = scrape_fails
 
     if scrape_fails and propagates_failure:
         with pytest.raises(RuntimeError, match="scrape exploded|returned 500"):
@@ -87,8 +88,8 @@ async def test_each_trigger_runs_the_alert_step_once_per_scrape(
     else:
         await run(client)
 
-    assert len(calls["scrape"]) == 1, "the trigger should scrape exactly once"
-    assert len(calls["alert"]) == 1, (
+    assert len(calls.scrape) == 1, "the trigger should scrape exactly once"
+    assert len(calls.alert) == 1, (
         f"{trigger} must run the scrape-health alert step exactly once per scrape"
     )
 
@@ -107,7 +108,7 @@ async def test_each_trigger_keeps_its_venue_selection(client, calls, run, expect
     """Routing through one shared run must not change which venues a trigger scrapes."""
     await run(client)
 
-    assert calls["scrape"] == [expected]
+    assert calls.scrape == [expected]
 
 
 async def test_a_cancelled_scrape_skips_the_alert_step(calls, _sessionmaker, monkeypatch):
@@ -130,4 +131,4 @@ async def test_a_cancelled_scrape_skips_the_alert_step(calls, _sessionmaker, mon
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    assert calls["alert"] == []
+    assert calls.alert == []
