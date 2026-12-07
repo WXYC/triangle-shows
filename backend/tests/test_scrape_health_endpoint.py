@@ -9,7 +9,22 @@ evaluate_staleness=settings.ENABLE_SCHEDULER wiring.
 
 from datetime import datetime, timedelta
 
-from app.models import ScrapeLog
+import pytest
+
+from app.api.v1 import _RECENT_SCRAPE_LOG_LIMIT
+from app.models import MANUAL_SCRAPER_TYPE, ScrapeLog
+
+
+@pytest.fixture
+def make_venue(make_venue):
+    """The shared factory defaults to a manual venue, which this endpoint excludes
+    (scrape_all never scrapes one), so default to a scraped type here instead."""
+
+    async def _make(**overrides):
+        overrides.setdefault("scraper_type", "venuepilot")
+        return await make_venue(**overrides)
+
+    return _make
 
 
 async def test_a_high_frequency_venue_still_sees_its_silent_zero_baseline(
@@ -30,9 +45,13 @@ async def test_a_high_frequency_venue_still_sees_its_silent_zero_baseline(
     venue = await make_venue(slug="high-frequency")
     now = datetime.utcnow()
 
-    # ~6 zero-event successes/day for 25 days: 150 rows, all inside the baseline window.
-    for i in range(150):
-        started = now - timedelta(hours=4 * i)
+    # More zero-event successes than the endpoint's row cap, all inside the baseline
+    # window, so the capped fetch cannot reach the 28-day baseline row and only the
+    # dedicated baseline query can supply it.
+    recent_rows = _RECENT_SCRAPE_LOG_LIMIT + 10
+    spacing = timedelta(days=27) / recent_rows
+    for i in range(recent_rows):
+        started = now - spacing * i
         session.add(
             ScrapeLog(
                 venue_id=venue.id, scraper_type=venue.scraper_type, status="success",
@@ -220,3 +239,17 @@ async def test_a_venue_stale_far_beyond_the_baseline_window_still_reports_stale(
     body = next(v for v in resp.json() if v["venue_slug"] == "long-dead")
     assert body["status"] == "critical"
     assert body["signal"] == "stale"
+
+
+async def test_a_manual_venue_is_not_reported(client, make_venue):
+    """scrape_all never scrapes a manual (promoter) venue, so it has no scrape history
+    to judge. Reporting it would show a permanent "unknown" (or "stale", once it had
+    history from before it became manual) and expose a promoter the public venue list
+    hides."""
+    await make_venue(slug="a-promoter", scraper_type=MANUAL_SCRAPER_TYPE)
+    await make_venue(slug="a-scraped-venue")
+
+    resp = await client.get("/api/v1/health/scrapers")
+
+    assert resp.status_code == 200
+    assert [v["venue_slug"] for v in resp.json()] == ["a-scraped-venue"]
