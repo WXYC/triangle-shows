@@ -12,6 +12,8 @@ the call, and collect_scrape_health_alerts (which alert_after_scrape looks up at
 time) counts the alert step and returns no messages, so nothing is sent.
 """
 
+import asyncio
+
 import pytest
 
 import app.main as app_main
@@ -80,7 +82,7 @@ async def test_each_trigger_runs_the_alert_step_once_per_scrape(
     calls["fail"][0] = scrape_fails
 
     if scrape_fails and propagates_failure:
-        with pytest.raises(Exception):
+        with pytest.raises(RuntimeError, match="scrape exploded|returned 500"):
             await run(client)
     else:
         await run(client)
@@ -106,3 +108,26 @@ async def test_each_trigger_keeps_its_venue_selection(client, calls, run, expect
     await run(client)
 
     assert calls["scrape"] == [expected]
+
+
+async def test_a_cancelled_scrape_skips_the_alert_step(calls, _sessionmaker, monkeypatch):
+    """Shutdown cancels an in-flight startup scrape. A cancelled run is not judged: the
+    alert step would commit state for a half-done run and then try to post from a
+    process that is exiting, where a lost post is never re-sent (at-most-once)."""
+    from app.services.scrape_run import scrape_and_alert
+
+    started = asyncio.Event()
+
+    async def _hang(self, scraper_types=None, exclude_scraper_types=None):
+        started.set()
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(ScrapeManager, "scrape_all", _hang)
+
+    task = asyncio.create_task(scrape_and_alert(_sessionmaker))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert calls["alert"] == []

@@ -18,7 +18,8 @@ site.toml's [integrations].google_analytics_id):
      instead when it's unset — opt-in, no vendor named (a bare {"text": ...}
      JSON POST is what Slack and Mattermost accept, and Discord accepts it too
      when the operator appends "/slack" to the webhook URL). Called by the
-     scrape-health alerts at the end of POST /api/scrape (issue #86 part 2).
+     scrape-health alerts at the end of every scrape run, whichever trigger
+     started it (app.services.scrape_run.scrape_and_alert; issue #86 part 2).
   3. report_error() additionally forwards to app.sentry_hook when it is
      importable and SENTRY_DSN is set — opt-in, isolated, deletable.
 
