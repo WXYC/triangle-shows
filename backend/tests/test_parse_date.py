@@ -87,11 +87,16 @@ def test_strips_ordinal_suffixes(text, expected):
 # --- No-year formats: assume current year, roll forward if well past ---
 
 def test_no_year_future_month_uses_current_year():
-    """A month/day comfortably in the future keeps the current year."""
+    """A month/day comfortably in the future is not rolled forward a year.
+
+    The expected year is the future date's own year, not today's: from December,
+    30 days ahead lands in January of next year, which is exactly what a year-less
+    "January 06" listing means then.
+    """
     today = date.today()
     future = today + timedelta(days=30)
     text = future.strftime("%B %d")  # e.g. "August 09"
-    assert BaseScraper.parse_date(text) == date(today.year, future.month, future.day)
+    assert BaseScraper.parse_date(text) == date(future.year, future.month, future.day)
 
 
 def test_no_year_recent_past_uses_current_year():
@@ -123,11 +128,14 @@ def test_no_year_well_past_month_rolls_to_next_year():
 
 
 def test_no_year_abbreviated_month_form():
-    """The year-less abbreviated-month format ("%b %d") is also supported."""
+    """The year-less abbreviated-month format ("%b %d") is also supported.
+
+    Expects the future date's own year so the test holds across New Year's.
+    """
     today = date.today()
     future = today + timedelta(days=45)
     text = future.strftime("%b %d")
-    assert BaseScraper.parse_date(text) == date(today.year, future.month, future.day)
+    assert BaseScraper.parse_date(text) == date(future.year, future.month, future.day)
 
 
 # --- Custom format list (webflow_cms passes its configured format) ---
