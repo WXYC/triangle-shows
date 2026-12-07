@@ -134,9 +134,8 @@ def evaluate_venue_health(
 
     `evaluate_staleness` gates signal 3 only. The endpoint passes
     `settings.ENABLE_SCHEDULER` (staleness is meaningless when nothing is scheduled
-    to run); the end-of-scrape alerts pass True unconditionally, since they run at
-    the end of a POST /api/scrape request, which is itself the evidence that
-    something (Cloud Scheduler, in production) is scheduling scrapes.
+    to run), and the end-of-scrape alerts pass the same setting so the two surfaces
+    never disagree about a venue.
     """
     visible = [log for log in logs if log.started_at <= now]
 

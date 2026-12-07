@@ -460,8 +460,9 @@ async def trigger_scrape(
     BROKE/RECOVERED alert for every venue whose health this run flipped, plus the daily
     digest on the market day's first run (app.services.scrape_health_alerts). This
     request is the only thing on the production cadence -- the in-app scheduler is off
-    in production -- so it is where alerting runs. That step is bounded and never
-    raises, so it cannot fail the scrape or hold its response for long.
+    in production -- so it is where alerting runs. That step also runs when the scrape
+    fails, is bounded, and never raises, so it cannot change the scrape's outcome or
+    hold its response for long.
     """
     from app.database import async_session
     from app.scrapers.manager import ScrapeManager
@@ -492,10 +493,12 @@ async def trigger_scrape(
         # describe_exception also names the exception class, so a failure whose
         # message is empty no longer reports a bare "" (upstream #15).
         raise HTTPException(status_code=500, detail=describe_exception(e))
-
-    # Outside the try above, after the scrape's own session has closed: an alerting
-    # problem is not a scrape failure, and alert_after_scrape swallows its own errors.
-    await alert_after_scrape(async_session)
+    finally:
+        # After the scrape's own session has closed, and on the failure path too: a
+        # scrape that raises wholesale still gets judged and still sends the day's
+        # digest. alert_after_scrape swallows its own errors, so it cannot replace the
+        # scrape's outcome.
+        await alert_after_scrape(async_session)
     return response
 
 
