@@ -40,7 +40,8 @@ class Settings(BaseSettings):
     # not exist, same policy as TELEMETRY_SALT above: no events, not degraded ones.
     # Read only by app/sentry_hook.py — app.main and app.scheduler never see it.
     SENTRY_DSN: str = ""
-    # Opt-in push delivery for the scrape-health digest (issue #86, not this PR).
+    # Opt-in push delivery for the scrape-health alerts and daily digest that
+    # POST /api/scrape sends at the end of each run (issue #86 part 2).
     # Empty means observability.send_alert() logs instead of posting. A generic
     # {"text": ...} JSON POST — no vendor named — is what Slack and Mattermost
     # accept, and Discord accepts it too when the operator appends "/slack".

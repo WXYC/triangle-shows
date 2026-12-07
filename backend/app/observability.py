@@ -17,8 +17,8 @@ site.toml's [integrations].google_analytics_id):
   2. send_alert() posts to an operator-configured ALERT_WEBHOOK_URL, or logs
      instead when it's unset — opt-in, no vendor named (a bare {"text": ...}
      JSON POST is what Slack and Mattermost accept, and Discord accepts it too
-     when the operator appends "/slack" to the webhook URL). Inert until the
-     scrape-health digest (issue #86) lands — nothing calls this yet.
+     when the operator appends "/slack" to the webhook URL). Called by the
+     scrape-health alerts at the end of POST /api/scrape (issue #86 part 2).
   3. report_error() additionally forwards to app.sentry_hook when it is
      importable and SENTRY_DSN is set — opt-in, isolated, deletable.
 
@@ -92,9 +92,9 @@ async def send_alert(text: str) -> None:
     """POST {"text": text} to settings.ALERT_WEBHOOK_URL; log instead when it's unset.
 
     Never raises — an alerting failure must not break whatever triggered the
-    alert (a scrape, a digest job). redact_credentials runs on `text` even though
+    alert (a scrape). redact_credentials runs on `text` even though
     callers are expected to have already scrubbed it: this is a fourth credential
-    sink (a future scrape-health digest embeds ScrapeLog.error_message) and
+    sink (the scrape-health alerts embed the evaluator's scrubbed error detail) and
     redact_credentials is idempotent, so double-scrubbing here is free.
     """
     scrubbed = redact_credentials(text)

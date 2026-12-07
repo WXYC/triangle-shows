@@ -1,6 +1,6 @@
 """
 SQLAlchemy ORM models defining the database schema for Venue, Event, EventMissState,
-ScrapeLog, and FeedFetch.
+ScrapeLog, FeedFetch, and the scrape-health alert state.
 
 Role: Shared data layer — imported by database.py (Base), scrapers/manager.py (upsert
 logic), and API route handlers. Migrations are managed by Alembic using these definitions.
@@ -264,6 +264,39 @@ class ScrapeLog(Base):
     __table_args__ = (
         Index("ix_scrape_logs_venue_id_started_at", "venue_id", started_at.desc()),
     )
+
+
+class ScrapeHealthState(Base):
+    """The last broken/not-broken state the scrape-health alerts saw for a venue.
+
+    Written at the end of every POST /api/scrape run (app.services.scrape_health_alerts).
+    A transition is the run whose conditional UPDATE actually flips ``is_broken``, so two
+    overlapping runs serialize on the row and only one of them alerts, and a restart or a
+    skipped run cannot lose a transition the way an in-memory "previous verdict" would.
+
+    Keyed by venue slug rather than venue id: the verdict carries the slug, and a row
+    for a venue later removed from venues.toml is harmless (it is simply never read).
+    """
+    __tablename__ = "scrape_health_states"
+
+    venue_slug: Mapped[str] = mapped_column(String(100), primary_key=True)
+    is_broken: Mapped[bool] = mapped_column(Boolean)  # status was warning or critical
+    changed_at: Mapped[datetime] = mapped_column(DateTime)  # naive UTC, when is_broken last flipped (or was first recorded)
+
+
+class ScrapeHealthDigest(Base):
+    """One row per market day on which the scrape-health digest was claimed.
+
+    The primary key is the claim: the first POST /api/scrape run of a market day inserts
+    today's row with ON CONFLICT DO NOTHING, and only the run whose insert lands sends
+    the digest. Concurrent runs and restarts therefore cannot send it twice. It is
+    claimed before it is sent, so a send that fails is not retried that day
+    (at-most-once, the same as any webhook post here).
+    """
+    __tablename__ = "scrape_health_digests"
+
+    digest_date: Mapped[date] = mapped_column(Date, primary_key=True)  # market-timezone calendar date
+    claimed_at: Mapped[datetime] = mapped_column(DateTime)  # naive UTC
 
 
 class FeedFetch(Base):

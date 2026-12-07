@@ -20,7 +20,7 @@ Requires: stdlib (zoneinfo) + app.site_config.
 """
 
 import zoneinfo
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Optional
 
 from app.site_config import load_site_config
@@ -39,6 +39,16 @@ def market_tz() -> zoneinfo.ZoneInfo:
 def today_in_market() -> date:
     """Current calendar date in the active region's market timezone."""
     return datetime.now(market_tz()).date()
+
+
+def market_date_of(instant: datetime) -> date:
+    """The market calendar date of ``instant``, a naive UTC datetime.
+
+    Naive UTC is what every timestamp column and ``datetime.utcnow()`` caller in this
+    app holds, so the zone is attached here rather than at each call site. Used by the
+    scrape-health digest to decide which market day a scrape run belongs to.
+    """
+    return instant.replace(tzinfo=timezone.utc).astimezone(market_tz()).date()
 
 
 def reset_market_tz_cache() -> None:
